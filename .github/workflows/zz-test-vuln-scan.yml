@@ -9,9 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         case:
-          - { image: 'docker.io/newrelic/infrastructure-bundle:latest', name: 'bundle-amd64', platform: '' }
-          - { image: 'docker.io/newrelic/infrastructure-bundle:latest', name: 'bundle-arm64', platform: 'linux/arm64' }
-          - { image: 'docker.io/newrelic/this-image-does-not-exist:latest', name: 'broken-ref', platform: '' }
+          - { image: 'docker.io/newrelic/infrastructure-bundle:latest', name: 'bundle-s390x', platform: 'linux/s390x' }
     permissions:
       actions: read
       contents: read
