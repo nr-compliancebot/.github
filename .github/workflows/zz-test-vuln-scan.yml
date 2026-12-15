@@ -1,0 +1,22 @@
+name: 'TEST org vulnerability scan (fork test branch only)'
+on:
+  push:
+    branches: [test/vuln-scan-fixes-min]
+permissions: {}
+jobs:
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+          - { image: 'docker.io/newrelic/infrastructure-bundle:latest', name: 'bundle-min' }
+          - { image: 'docker.io/newrelic/this-image-does-not-exist:latest', name: 'broken-ref-min' }
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/org-level-vulnerability-scan.yml
+    with:
+      image-name: ${{ matrix.case.image }}
+      scan-name: ${{ matrix.case.name }}

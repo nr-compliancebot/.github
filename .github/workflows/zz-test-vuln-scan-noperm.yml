@@ -1,0 +1,15 @@
+name: 'TEST org vulnerability scan, caller without actions read (fork test branch only)'
+on:
+  push:
+    branches: [test/vuln-scan-fixes-min]
+permissions: {}
+jobs:
+  scan:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/org-level-vulnerability-scan.yml
+    with:
+      image-name: 'docker.io/newrelic/infrastructure-bundle:latest'
+      scan-name: 'noperm-min'
