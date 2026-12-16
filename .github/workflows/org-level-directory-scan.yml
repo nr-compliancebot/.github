@@ -1,0 +1,285 @@
+name: 'Organization Directory Vulnerability Scan'
+
+# Scans files instead of a container image: the calling repository's checkout, or an
+# Actions artifact the caller uploaded earlier in the same run (such as an unpacked release).
+
+on:
+  workflow_call:
+    inputs:
+      scan-name:
+        description: 'Unique per scan in the calling repo; used as the SARIF category so scans do not overwrite each other'
+        required: false
+        type: string
+        default: 'source'
+      artifact-name:
+        description: 'Actions artifact from the same run to scan, such as an unpacked release. Empty scans the repository checkout.'
+        required: false
+        type: string
+        default: ''
+      path:
+        description: 'Directory to scan, relative to the repository checkout or to the artifact root'
+        required: false
+        type: string
+        default: '.'
+      fail-severity:
+        description: 'Fixable vulns at or above this severity trigger the alert/failure (critical|high|medium|low)'
+        required: false
+        type: string
+        default: 'high'
+      fail-on-findings:
+        description: 'Fail the workflow (blocking check) when fixable vulns at/above fail-severity are found'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      TEAM_SLACK_WEBHOOK_URL:
+        description: 'Slack webhook for team-specific vulnerability alerts'
+        required: false
+
+# Callers must grant every permission the scan jobs request. GitHub refuses to
+# start the run if a called job asks for more than its caller granted.
+permissions: {}
+
+jobs:
+  trivy:
+    name: Trivy
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read   # upload-sarif reads the run in private and internal repositories
+      contents: read
+      security-events: write
+    env:
+      TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db
+      TRIVY_JAVA_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-java-db
+    outputs:
+      findings: ${{ steps.gate.outcome == 'failure' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download the artifact to scan
+        if: inputs.artifact-name != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: scan-target
+
+      # A checkout has lock files, which `fs` reads; an unpacked release has installed
+      # packages (node_modules, site-packages) and no lock file, which only `rootfs` reads.
+      - name: Choose what to scan
+        id: target
+        env:
+          ARTIFACT: ${{ inputs.artifact-name }}
+          SCAN_PATH: ${{ inputs.path }}
+        run: |
+          if [ -n "$ARTIFACT" ]; then
+            echo "dir=scan-target/$SCAN_PATH" >> "$GITHUB_OUTPUT"
+            echo "type=rootfs" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=$SCAN_PATH" >> "$GITHUB_OUTPUT"
+            echo "type=fs" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Map severity threshold
+        id: sev
+        env:
+          FAIL_SEVERITY: ${{ inputs.fail-severity }}
+        run: |
+          case "$FAIL_SEVERITY" in
+            critical) echo "list=CRITICAL" ;;
+            high)     echo "list=CRITICAL,HIGH" ;;
+            medium)   echo "list=CRITICAL,HIGH,MEDIUM" ;;
+            low)      echo "list=CRITICAL,HIGH,MEDIUM,LOW" ;;
+            *) echo "::error::invalid fail-severity '$FAIL_SEVERITY'"; exit 1 ;;
+          esac >> "$GITHUB_OUTPUT"
+
+      - name: Run Trivy for console output (All Vulnerabilities)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: ${{ steps.target.outputs.type }}
+          scan-ref: ${{ steps.target.outputs.dir }}
+          format: 'table'
+          exit-code: '0'
+
+      - name: Run Trivy for SARIF report (Fixed Vulnerabilities Only)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: ${{ steps.target.outputs.type }}
+          scan-ref: ${{ steps.target.outputs.dir }}
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          exit-code: '0'
+          skip-setup-trivy: true
+
+      # Upload even when there are zero results: that is what closes fixed alerts.
+      - name: Upload Trivy SARIF report to GitHub Security
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: trivy/${{ inputs.scan-name }}
+
+      - name: Trivy gate (fixable vulns at/above threshold)
+        id: gate
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: ${{ steps.target.outputs.type }}
+          scan-ref: ${{ steps.target.outputs.dir }}
+          ignore-unfixed: true
+          severity: ${{ steps.sev.outputs.list }}
+          format: 'table'
+          exit-code: '1'
+          skip-setup-trivy: true
+
+  grype:
+    name: Grype
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read   # upload-sarif reads the run in private and internal repositories
+      contents: read
+      security-events: write
+    outputs:
+      findings: ${{ steps.gate.outputs.findings }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download the artifact to scan
+        if: inputs.artifact-name != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: scan-target
+
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      # Grype cannot choose catalogers. Syft's directory catalogers read lock files; an
+      # unpacked release has none, so it is cataloged with the installed-package (image) set.
+      - name: Catalog packages
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          ARTIFACT: ${{ inputs.artifact-name }}
+          SCAN_PATH: ${{ inputs.path }}
+        run: |
+          if [ -n "$ARTIFACT" ]; then
+            "$SYFT" scan "dir:scan-target/$SCAN_PATH" --override-default-catalogers image -o syft-json=sbom.json
+          else
+            "$SYFT" scan "dir:$SCAN_PATH" -o syft-json=sbom.json
+          fi
+          echo "Packages cataloged: $(jq '.artifacts | length' sbom.json)"
+
+      # scan-action fails the step when Grype itself errors, even with fail-build: false;
+      # findings above severity-cutoff only produce a warning.
+      - name: Run Grype for SARIF report (Fixed Vulnerabilities Only)
+        uses: anchore/scan-action@1638637db639e0ade3258b51db49a9a137574c3e # v6.5.1
+        with:
+          sbom: 'sbom.json'
+          only-fixed: true
+          by-cve: true   # report CVE IDs where one exists, so findings match Trivy's
+          severity-cutoff: ${{ inputs.fail-severity }}
+          fail-build: false
+          output-format: 'sarif'
+          output-file: 'grype-results.sarif'
+          cache-db: true
+
+      # Paths relative to the scanned directory, without a source-name prefix or a leading
+      # slash, so Code scanning matches Grype results by rule and path as it does Trivy's.
+      - name: Normalize Grype result paths
+        if: always() && hashFiles('grype-results.sarif') != ''
+        run: |
+          jq '.runs[] |= (
+                (.results[]? |= (del(.partialFingerprints)
+                  | .locations[]?.physicalLocation.artifactLocation.uri |= (sub("^.*?//"; "") | sub("^/+"; ""))))
+                | (.artifacts[]?.location.uri |= (sub("^.*?//"; "") | sub("^/+"; ""))))' \
+            grype-results.sarif > grype-results.normalized.sarif
+          mv grype-results.normalized.sarif grype-results.sarif
+
+      - name: Upload Grype SARIF report to GitHub Security
+        if: always() && hashFiles('grype-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4
+        with:
+          sarif_file: 'grype-results.sarif'
+          category: grype/${{ inputs.scan-name }}
+
+      - name: Run Grype for the gate (Fixed Vulnerabilities Only)
+        uses: anchore/scan-action@1638637db639e0ade3258b51db49a9a137574c3e # v6.5.1
+        with:
+          sbom: 'sbom.json'
+          only-fixed: true
+          by-cve: true
+          severity-cutoff: ${{ inputs.fail-severity }}
+          fail-build: false
+          output-format: 'json'
+          output-file: 'grype-gate.json'
+          cache-db: true
+
+      - name: Grype gate
+        id: gate
+        env:
+          FAIL_SEVERITY: ${{ inputs.fail-severity }}
+        run: |
+          count=$(jq --arg cut "$FAIL_SEVERITY" '
+            ["critical","high","medium","low"] as $order
+            | [.matches[]? | (.vulnerability.severity | ascii_downcase) as $s
+                | select(($order | index($s)) as $i | $i != null and $i <= ($order | index($cut)))]
+            | length' grype-gate.json)
+          echo "Grype: $count fixable vulnerabilities at or above $FAIL_SEVERITY"
+          if [ "$count" -gt 0 ]; then findings=true; else findings=false; fi
+          echo "findings=$findings" >> "$GITHUB_OUTPUT"
+
+  report:
+    name: Report
+    needs: [trivy, grype]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Send Slack Notification on Findings
+        if: >-
+          (needs.trivy.outputs.findings == 'true' || needs.grype.outputs.findings == 'true')
+          && github.event_name != 'pull_request'
+        continue-on-error: true   # a missing/broken webhook must not fail the scan
+        uses: slackapi/slack-github-action@70cd7be8e40a46e8b0eced40b0de447bdb42f68e # v1.26.0
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.TEAM_SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": { "type": "mrkdwn", "text": "🚨 *Vulnerability Alert in `${{ github.repository }}`* (`${{ inputs.scan-name }}`)" }
+                },
+                {
+                  "type": "section",
+                  "text": { "type": "mrkdwn", "text": "Fixable vulnerabilities at *${{ inputs.fail-severity }}* or above in `${{ inputs.artifact-name || 'repository' }}/${{ inputs.path }}`.\nTrivy: ${{ needs.trivy.outputs.findings == 'true' && 'found' || 'clean' }} · Grype: ${{ needs.grype.outputs.findings == 'true' && 'found' || 'clean' }}" }
+                },
+                {
+                  "type": "actions",
+                  "elements": [ { "type": "button", "text": { "type": "plain_text", "text": "View Workflow Run" }, "url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" } ]
+                }
+              ]
+            }
+
+      - name: Fail if a scanner did not run
+        if: needs.trivy.result != 'success' || needs.grype.result != 'success'
+        run: |
+          echo "::error::A scanner job failed to run (this is not a finding)"
+          exit 1
+
+      - name: Enforce (optional blocking)
+        if: inputs.fail-on-findings && (needs.trivy.outputs.findings == 'true' || needs.grype.outputs.findings == 'true')
+        env:
+          FAIL_SEVERITY: ${{ inputs.fail-severity }}
+        run: |
+          echo "::error::Fixable vulnerabilities at or above $FAIL_SEVERITY were found"
+          exit 1
